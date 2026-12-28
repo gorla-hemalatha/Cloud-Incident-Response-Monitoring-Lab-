@@ -1,0 +1,45 @@
+{
+  "version": "0",
+  "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "detail-type": "CloudWatch Alarm State Change",
+  "source": "aws.cloudwatch",
+  "account": "123456789012",
+  "time": "2026-12-28T10:15:00Z",
+  "region": "ap-south-1",
+  "resources": [
+    "arn:aws:cloudwatch:ap-south-1:123456789012:alarm:aws-cloud-incident-response-high-cpu-alarm"
+  ],
+  "detail": {
+    "alarmName": "aws-cloud-incident-response-high-cpu-alarm",
+    "state": {
+      "value": "ALARM",
+      "reason": "Threshold Crossed: 2 out of the last 2 datapoints [78.42 (28/12/26 10:10:00), 81.15 (28/12/26 10:15:00)] were greater than the threshold (70.0).",
+      "timestamp": "2026-12-28T10:15:00.000+0000"
+    },
+    "previousState": {
+      "value": "OK",
+      "reason": "Threshold Crossed: 1 datapoint [12.34 (28/12/26 10:05:00)] was not greater than the threshold (70.0).",
+      "timestamp": "2026-12-28T10:05:00.000+0000"
+    },
+    "configuration": {
+      "description": "Triggers when EC2 CPU utilization exceeds 70%.",
+      "metrics": [
+        {
+          "id": "m1",
+          "metricStat": {
+            "metric": {
+              "namespace": "AWS/EC2",
+              "name": "CPUUtilization",
+              "dimensions": {
+                "InstanceId": "i-0123456789abcdef0"
+              }
+            },
+            "period": 300,
+            "stat": "Average"
+          },
+          "returnData": true
+        }
+      ]
+    }
+  }
+}

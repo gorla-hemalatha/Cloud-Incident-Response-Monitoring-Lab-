@@ -1,0 +1,399 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS Cloud Incident Detection, Response & Automated Remediation System.
+  Monitors an EC2 web application with CloudWatch, routes alarm state changes
+  through EventBridge to a Python Lambda handler, logs incidents to DynamoDB,
+  sends SNS email alerts, and runs controlled remediation via Systems Manager.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address to receive SNS incident and remediation alerts (confirmation required).
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID where the EC2 instance and security group will be created (default VPC recommended).
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet ID with auto-assign public IPv4 enabled (avoids needing a costly NAT Gateway).
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t2.micro
+      - t3.small
+    Description: EC2 instance type. Check AWS Free Tier eligibility for your account and region.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: SSM parameter path that dynamically resolves the latest Amazon Linux 2023 AMI.
+
+  HttpIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR allowed to access HTTP port 80. Restrict to <YOUR_IP>/32 for tighter security.
+
+  CpuAlarmThreshold:
+    Type: Number
+    Default: 70
+    MinValue: 1
+    MaxValue: 100
+    Description: CPUUtilization percentage threshold that triggers the CloudWatch alarm.
+
+  AlarmEvaluationPeriods:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+    Description: Number of 5-minute evaluation periods above threshold before firing ALARM.
+
+  CooldownMinutes:
+    Type: Number
+    Default: 15
+    MinValue: 1
+    MaxValue: 120
+    Description: Minutes to wait before running another automated remediation for the same alarm.
+
+  EnableRemediation:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Set to false to test detection, DynamoDB logging, and SNS alerting before enabling SSM remediation.
+
+  RemediationServiceName:
+    Type: String
+    Default: httpd
+    AllowedPattern: "^[a-zA-Z0-9._@-]+$"
+    Description: Target systemd service restarted by SSM remediation (change temporarily to test failure handling).
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Security Group (No SSH port 22 needed — managed via AWS Systems Manager)
+  # ---------------------------------------------------------------------------
+  WebAppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP access to demo web app; no inbound SSH (SSM managed).
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref HttpIngressCidr
+          Description: HTTP access to the demo web application
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTPS for SSM Agent, CloudWatch, and AL2023 package repos
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTP for package repository mirrors if needed
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-webapp-sg"
+        - Key: Project
+          Value: aws-cloud-incident-response
+
+  # ---------------------------------------------------------------------------
+  # 2. IAM Role & Instance Profile for EC2 (SSM Agent only — least privilege)
+  # ---------------------------------------------------------------------------
+  WebAppInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-ec2-ssm-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Project
+          Value: aws-cloud-incident-response
+
+  WebAppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${AWS::StackName}-ec2-ssm-profile"
+      Roles:
+        - !Ref WebAppInstanceRole
+
+  # ---------------------------------------------------------------------------
+  # 3. EC2 Instance Hosting a Simple Apache (httpd) Web Application
+  # ---------------------------------------------------------------------------
+  WebAppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref WebAppSecurityGroup
+      IamInstanceProfile: !Ref WebAppInstanceProfile
+      # Keep basic 5-minute monitoring to avoid extra detailed-monitoring charges.
+      Monitoring: false
+      # Enforce IMDSv2 to protect instance metadata credentials against SSRF.
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          dnf install -y httpd
+          cat <<'EOF' > /var/www/html/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <title>CloudOps Demo Web App</title>
+          </head>
+          <body>
+            <h1>AWS CloudOps Demo Application is Running</h1>
+            <p>Monitored by CloudWatch and managed by AWS Systems Manager.</p>
+          </body>
+          </html>
+          EOF
+          systemctl enable --now httpd
+          systemctl enable --now amazon-ssm-agent || true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-webapp"
+        - Key: Project
+          Value: aws-cloud-incident-response
+
+  # ---------------------------------------------------------------------------
+  # 4. DynamoDB Table for Incident Logging & Cooldown Lookups (On-Demand)
+  # ---------------------------------------------------------------------------
+  IncidentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-incidents"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: alarm_id
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alarm_id
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: aws-cloud-incident-response
+
+  # ---------------------------------------------------------------------------
+  # 5. SNS Topic & Email Subscription for Operations Alerts
+  # ---------------------------------------------------------------------------
+  IncidentAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-incident-alerts"
+      Tags:
+        - Key: Project
+          Value: aws-cloud-incident-response
+
+  IncidentAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref IncidentAlertsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---------------------------------------------------------------------------
+  # 6. CloudWatch Log Group (14-day retention to control storage costs)
+  # ---------------------------------------------------------------------------
+  IncidentHandlerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-incident-handler"
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------------
+  # 7. Least-Privilege IAM Role for the Lambda Incident Handler
+  # ---------------------------------------------------------------------------
+  IncidentHandlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IncidentResponseLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowLambdaLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-incident-handler:*"
+              - Sid: AllowDynamoDBIncidentAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource: !GetAtt IncidentsTable.Arn
+              - Sid: AllowSNSPublish
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref IncidentAlertsTopic
+              - Sid: AllowSSMRunShellOnTargetInstance
+                Effect: Allow
+                Action:
+                  - ssm:SendCommand
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${WebAppInstance}"
+                  - !Sub "arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript"
+              - Sid: AllowSSMCommandVerification
+                Effect: Allow
+                Action:
+                  - ssm:GetCommandInvocation
+                # AWS IAM does not support resource-level ARNs for GetCommandInvocation.
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: aws-cloud-incident-response
+
+  # ---------------------------------------------------------------------------
+  # 8. Python Lambda Function for Incident Processing & Remediation
+  # ---------------------------------------------------------------------------
+  IncidentHandlerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: IncidentHandlerLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-incident-handler"
+      Description: Processes CloudWatch CPU alarms, logs incidents, alerts via SNS, and runs SSM remediation.
+      CodeUri: .
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      MemorySize: 256
+      Timeout: 90
+      Role: !GetAtt IncidentHandlerRole.Arn
+      Environment:
+        Variables:
+          INCIDENTS_TABLE_NAME: !Ref IncidentsTable
+          SNS_TOPIC_ARN: !Ref IncidentAlertsTopic
+          TARGET_INSTANCE_ID: !Ref WebAppInstance
+          REMEDIATION_SERVICE: !Ref RemediationServiceName
+          COOLDOWN_MINUTES: !Ref CooldownMinutes
+          SSM_POLL_INTERVAL_SECONDS: "3"
+          SSM_MAX_POLL_ATTEMPTS: "10"
+          ENABLE_REMEDIATION: !Ref EnableRemediation
+      Tags:
+        Project: aws-cloud-incident-response
+
+  # ---------------------------------------------------------------------------
+  # 9. CloudWatch Alarm Monitoring EC2 CPU Utilization
+  # ---------------------------------------------------------------------------
+  HighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-high-cpu-alarm"
+      AlarmDescription: Triggers when EC2 CPU utilization exceeds the configured threshold.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: !Ref AlarmEvaluationPeriods
+      Threshold: !Ref CpuAlarmThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref WebAppInstance
+
+  # ---------------------------------------------------------------------------
+  # 10. EventBridge Rule Routing Alarm State Changes (ALARM & OK) to Lambda
+  # ---------------------------------------------------------------------------
+  AlarmStateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-cpu-alarm-rule"
+      Description: Routes HighCpuAlarm ALARM and OK state changes to the incident handler Lambda.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - !Ref HighCpuAlarm
+          state:
+            value:
+              - ALARM
+              - OK
+      Targets:
+        - Id: IncidentHandlerLambdaTarget
+          Arn: !GetAtt IncidentHandlerFunction.Arn
+
+  EventBridgeInvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt IncidentHandlerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AlarmStateChangeRule.Arn
+
+Outputs:
+  InstanceId:
+    Description: EC2 Instance ID hosting the demo web application.
+    Value: !Ref WebAppInstance
+
+  WebAppUrl:
+    Description: Demo web application URL (requires public IP on the chosen subnet).
+    Value: !Sub "http://${WebAppInstance.PublicDnsName}"
+
+  AlarmName:
+    Description: CloudWatch Alarm name monitoring EC2 CPU utilization.
+    Value: !Ref HighCpuAlarm
+
+  EventRuleName:
+    Description: EventBridge rule name routing alarm state changes.
+    Value: !Ref AlarmStateChangeRule
+
+  LambdaFunctionName:
+    Description: Incident handler Lambda function name.
+    Value: !Ref IncidentHandlerFunction
+
+  IncidentsTableName:
+    Description: DynamoDB table storing incident records.
+    Value: !Ref IncidentsTable
+
+  SnsTopicArn:
+    Description: SNS Topic ARN for incident email alerts.
+    Value: !Ref IncidentAlertsTopic
